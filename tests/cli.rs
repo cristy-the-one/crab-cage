@@ -259,3 +259,34 @@ fn main() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn summary_separates_scored_from_proven_and_checks_the_saved_region() {
+    let dir = std::env::temp_dir().join(format!("crab-summary-evidence-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let region = "    42\n";
+    let hash = crab_cage::pipeline::candidate_hash(region);
+    let read = || {
+        let output = Command::new(crab_exe())
+            .arg("summary")
+            .arg(&dir)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    fs::write(dir.join("journal.jsonl"), format!(
+        "{{\"n\":1,\"proposer\":\"seed\",\"gate\":\"run\",\"status\":\"scored\",\"score\":0,\"hash\":\"aaaaaaaaaaaaaaaa\",\"diagnostics\":[]}}\n\
+         {{\"n\":2,\"proposer\":\"model\",\"gate\":\"oracle\",\"status\":\"proven\",\"score\":2,\"hash\":\"{hash}\",\"diagnostics\":[]}}"
+    )).unwrap();
+    fs::write(dir.join("best.region.rs"), region).unwrap();
+    let stats = read();
+    assert_eq!(stats["best"]["score"], 0.0);
+    assert_eq!(stats["best_proven"]["score"], 2.0);
+    assert_eq!(stats["best_proven"]["hash"], hash);
+    assert_eq!(stats["best_region"], region);
+    fs::write(dir.join("best.region.rs"), "stale").unwrap();
+    assert!(read()["best_region"].is_null());
+    fs::remove_dir_all(dir).unwrap();
+}

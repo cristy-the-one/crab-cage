@@ -22,7 +22,7 @@ Crab Cage is MIT OR Apache-2.0. It does not phone home. The only network client 
 ## What you need
 
 - Rust (the 1.74 toolchain or anything newer) and `rustc` on `PATH`. Linux and Windows are the tested hosts.
-- Optional: a [lust v0.4.0](https://github.com/cristy-the-one/lust-lang/releases/tag/v0.4.0) binary (prebuilt releases for Linux, Windows, and macOS). Without lust, `rustc` does the fast gates too: slower, same results.
+- Optional: a [lust v0.4.2](https://github.com/cristy-the-one/lust-lang/releases/tag/v0.4.2) binary (prebuilt releases for Linux, Windows, and macOS). Without lust, `rustc` does the fast gates too: slower, same results.
 - Optional, for `--backend local`: Ollama or llama.cpp with a coding model. See [A local model](#a-local-model).
 
 ## Build
@@ -155,6 +155,14 @@ prompts/          with --backend local: each request to the model and its reply,
 - **`--budget N`** is the number of candidates to journal, the seed included (default 200). A run also stops after 50 proposals in a row that add nothing new.
 - **`--jobs N`** evaluates up to `N` candidates at the same time. The journal keeps the order the candidates were proposed in.
 - **`work/divergences/<hash>/`** holds the source, the input, and both outputs whenever lust and `rustc` disagree. Each one is a lust bug report.
+
+Use `crab-cage summary <out> --json` to distinguish the lowest score (`best`,
+including provisional scores) from the lowest rustc-verified result
+(`best_proven`). `best_region` is null unless the saved region matches the
+verified candidate's hash. Summary streams the journal once. Resume keeps
+the hashes needed for deduplication and updates totals as verdicts arrive.
+An incomplete final record is replaced on the next append, even if a crash
+split a UTF-8 character. Malformed newline-terminated records are errors.
 
 Past runs can also supply proposal evidence through Grap's
 [`crab_memory` example](https://github.com/cristy-the-one/grap-rust/blob/master/examples/crab_memory.rs),
