@@ -275,3 +275,60 @@ fn real_lust_run_uses_the_daemon_and_stops_it() {
     std::thread::sleep(Duration::from_millis(500));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn real_lust_repairs_a_borrow_conflict_then_rustc_proves_the_region() {
+    use crab_cage::pipeline::{evaluate, EvalOptions, Status, Toolchain};
+    let Some(bin) = real_lust() else { return };
+    let tool = lust::probe(&bin, Duration::from_secs(15)).unwrap();
+    let work = std::env::temp_dir().join(format!("crab-borrow-fix-{}", std::process::id()));
+    let mut nugget = crab_cage::nugget::load(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("nuggets/sum-squares"),
+    )
+    .unwrap();
+    nugget.prefix.insert_str(
+        0,
+        "fn square(v: &mut Vec<i64>, i: usize, x: i64) { v.insert(i, x * x); }\n",
+    );
+    nugget.region_first_line += 1;
+    let broken = "    let mut v: Vec<i64> = Vec::new();\n    for x in xs {\n        square(&mut v, v.len(), *x);\n    }\n    v.iter().sum()\n";
+    let fix = crab_cage::repair::lust_auto_fix(tool.clone(), work.clone());
+    let fixed = fix(&nugget, broken).expect("lust 0.4.2 should hoist the conflicting argument");
+    let result = evaluate(
+        &nugget,
+        &fixed,
+        &Toolchain { lust: Some(tool) },
+        &EvalOptions {
+            work_dir: work.clone(),
+            host_memory: 1024 * 1024 * 1024,
+            compile_timeout: Duration::from_secs(60),
+            oracle: true,
+            slot: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(result.status, Status::Proven, "{result:?}");
+    assert_eq!(result.score, Some(0.0));
+    let _ = std::fs::remove_dir_all(work);
+}
+
+#[test]
+fn relative_output_does_not_duplicate_the_lust_work_directory() {
+    let Some(bin) = real_lust() else { return };
+    let root = std::env::temp_dir().join(format!("crab-relative-work-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_crab-cage"))
+        .current_dir(&root)
+        .arg("run")
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("nuggets/sum-squares"))
+        .args(["--out", "nested/run", "--budget", "1", "--lust-bin"])
+        .arg(std::env::current_dir().unwrap().join(bin))
+        .output()
+        .unwrap();
+    let bytes = std::fs::read(root.join("nested/run/journal.jsonl"))
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&result.stderr)));
+    let seed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(seed["status"], "proven", "{seed}");
+    assert_eq!(seed["gate"], "oracle");
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use crate::breed::BreedProposer;
 use crate::error::{err, Result};
-use crate::journal::Journal;
+use crate::journal::{Journal, ProvenScan};
 use crate::lust;
 use crate::nugget::{self, GoalSpec, Nugget, Objective};
 use crate::pipeline::{
@@ -266,6 +266,30 @@ pub fn attach_model_with_species<'a>(
     slot: &'a mut Option<ModelProposer>,
     proposers: &mut Vec<&'a mut dyn Proposer>,
 ) -> Result<()> {
+    attach_model_with_memory(
+        backend, endpoint, model, lust_bin, seed, prompt_dir, repairs, species, None, slot,
+        proposers,
+    )
+}
+
+/// Load optional offline evidence once before starting the search.
+#[allow(clippy::too_many_arguments)]
+pub fn attach_model_with_memory<'a>(
+    backend: Option<&str>,
+    endpoint: Option<&str>,
+    model: Option<&str>,
+    lust_bin: Option<&Path>,
+    seed: Option<u64>,
+    prompt_dir: Option<&Path>,
+    repairs: Option<&crate::repair::RepairLog>,
+    species: Option<&SpeciesHandle>,
+    failure_memory: Option<&Path>,
+    slot: &'a mut Option<ModelProposer>,
+    proposers: &mut Vec<&'a mut dyn Proposer>,
+) -> Result<()> {
+    if failure_memory.is_some() && backend.is_none() {
+        return Err(err("--failure-memory needs --backend local"));
+    }
     if backend.is_none() && endpoint.is_none() && model.is_none() {
         return Ok(());
     }
@@ -286,14 +310,16 @@ pub fn attach_model_with_species<'a>(
     // Private to this process: two runs must not write the same file.
     let opinion_dir =
         std::env::temp_dir().join(format!("crab-cage-second-opinion-{}", std::process::id()));
-    *slot = Some(
-        ModelProposer::new(endpoint, model, capabilities)?
-            .with_second_opinion(crate::proposer::rustc_second_opinion(opinion_dir))
-            .with_seed(seed)
-            .with_prompt_log(prompt_dir.map(Path::to_path_buf))
-            .with_repairs(repairs.cloned())
-            .with_species(species.cloned()),
-    );
+    let mut local = ModelProposer::new(endpoint, model, capabilities)?
+        .with_second_opinion(crate::proposer::rustc_second_opinion(opinion_dir))
+        .with_seed(seed)
+        .with_prompt_log(prompt_dir.map(Path::to_path_buf))
+        .with_repairs(repairs.cloned())
+        .with_species(species.cloned());
+    if let Some(path) = failure_memory {
+        local = local.with_failure_memory(path)?;
+    }
+    *slot = Some(local);
     if let Some(proposer) = slot.as_mut() {
         proposers.push(proposer);
     }
@@ -343,7 +369,8 @@ pub fn execute_evolved(
         None => None,
     };
     let mut lust = lust;
-    let work_dir = options.out_dir.join("work");
+    // Lust runs inside work/. Resolve it once so slot and binary paths stay valid there.
+    let work_dir = std::env::current_dir()?.join(&options.out_dir).join("work");
     // Declared before anything that can fail, so the daemon is stopped on
     // every way out of this function, an error included.
     let _daemon = match lust.as_mut() {
@@ -359,7 +386,7 @@ pub fn execute_evolved(
     let journal_path = options.out_dir.join("journal.jsonl");
     let mut journal = Journal::open(&journal_path)?;
 
-    let mut best = restored_best(&options.out_dir, &journal_path)?;
+    let mut best = restored_best(&options.out_dir, &journal.stats.verified)?;
     let max_species = evo.species.max(1);
     let restored_pair = best
         .as_ref()
@@ -382,7 +409,7 @@ pub fn execute_evolved(
                     print_goal_reached(current_best.score, spec);
                 }
                 return finish_evolved(
-                    &journal_path,
+                    &journal,
                     nugget.objective,
                     options.coverage,
                     target,
@@ -426,7 +453,7 @@ pub fn execute_evolved(
         }
         if outcome.stop {
             return finish_evolved(
-                &journal_path,
+                &journal,
                 nugget.objective,
                 options.coverage,
                 target,
@@ -546,7 +573,7 @@ pub fn execute_evolved(
     }
 
     finish_evolved(
-        &journal_path,
+        &journal,
         nugget.objective,
         options.coverage,
         target,
@@ -687,13 +714,13 @@ fn print_goal_reached(score: f64, spec: GoalSpec) {
 }
 
 fn finish_evolved(
-    journal_path: &Path,
+    journal: &Journal,
     objective: Objective,
     coverage: bool,
     target: ResolvedTarget,
     archive: &SpeciesHandle,
 ) -> Result<RunOutput> {
-    let summary = Journal::summary(journal_path)?;
+    let summary = journal.stats.summary();
     crate::console::print(&summary);
     {
         let arch = archive.borrow();
@@ -706,34 +733,14 @@ fn finish_evolved(
         }
     }
     if coverage {
-        crate::console::line(&format!("lust-only {}", count_lust_only(journal_path)?));
+        crate::console::line(&format!("lust-only {}", journal.stats.lust_only));
     }
-    let proven = scan_proven(journal_path)?;
+    let proven = &journal.stats.verified;
     let solved = match target.stop_spec {
         Some(spec) => proven.lowest_score.is_some_and(|score| spec.reached(score)),
-        None => exit_solved(objective, &proven),
+        None => exit_solved(objective, proven),
     };
     Ok(RunOutput { solved })
-}
-
-/// Journal lines whose note says lust refused what rustc accepts.
-fn count_lust_only(path: &Path) -> Result<usize> {
-    if !path.is_file() {
-        return Ok(0);
-    }
-    let mut count = 0;
-    for line in fs::read_to_string(path)?.lines() {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if value["note"]
-            .as_str()
-            .is_some_and(|note| note.starts_with(pipeline::LUST_ONLY))
-        {
-            count += 1;
-        }
-    }
-    Ok(count)
 }
 
 fn exit_solved(objective: Objective, proven: &ProvenScan) -> bool {
@@ -743,77 +750,8 @@ fn exit_solved(objective: Objective, proven: &ProvenScan) -> bool {
     }
 }
 
-struct ProvenScan {
-    lowest_score: Option<f64>,
-    lowest_hash: Option<String>,
-    any: bool,
-    zero: bool,
-}
-
-/// Lowest finite `proven` score in the journal. A tie keeps the earlier line.
-/// A truncated final line is ignored, matching [`Journal::open`].
-fn scan_proven(path: &Path) -> Result<ProvenScan> {
-    let text = if path.is_file() {
-        fs::read_to_string(path)?
-    } else {
-        String::new()
-    };
-    let ends_with_newline = text.ends_with('\n');
-    let segments: Vec<&str> = text.split('\n').collect();
-    let mut scan = ProvenScan {
-        lowest_score: None,
-        lowest_hash: None,
-        any: false,
-        zero: false,
-    };
-    for (index, raw) in segments.iter().enumerate() {
-        let line = raw.trim_end_matches('\r').trim();
-        if line.is_empty() {
-            continue;
-        }
-        let is_last = index + 1 == segments.len();
-        let value: serde_json::Value = match serde_json::from_str(line) {
-            Ok(value) => value,
-            Err(_) if is_last && !ends_with_newline => continue,
-            Err(error) => {
-                return Err(err(format!(
-                    "{}: journal line {}: {error}",
-                    path.display(),
-                    index + 1
-                )));
-            }
-        };
-        if value.get("status").and_then(|status| status.as_str()) != Some("proven") {
-            continue;
-        }
-        scan.any = true;
-        let Some(score) = value.get("score").and_then(serde_json::Value::as_f64) else {
-            continue;
-        };
-        if !score.is_finite() {
-            continue;
-        }
-        if score == 0.0 {
-            scan.zero = true;
-        }
-        let Some(hash) = value.get("hash").and_then(|hash| hash.as_str()) else {
-            continue;
-        };
-        let take = match scan.lowest_score {
-            Some(best) => score < best,
-            None => true,
-        };
-        if take {
-            scan.lowest_score = Some(score);
-            scan.lowest_hash = Some(hash.to_string());
-        }
-    }
-    Ok(scan)
-}
-
-fn restored_best(out_dir: &Path, journal_path: &Path) -> Result<Option<Best>> {
-    let scan = scan_proven(journal_path)?;
-    let (Some(score), Some(hash)) = (scan.lowest_score, scan.lowest_hash) else {
+fn restored_best(out_dir: &Path, scan: &ProvenScan) -> Result<Option<Best>> {
+    let (Some(score), Some(hash)) = (scan.lowest_score, scan.lowest_hash.as_deref()) else {
         return Ok(None);
     };
     let region = out_dir.join("best.region.rs");
@@ -1363,12 +1301,16 @@ mod tests {
         fs::write(dir.join("best.region.rs"), kept).unwrap();
         fs::write(dir.join("best.rs"), "old\n").unwrap();
 
-        let best = restored_best(&dir, &journal).unwrap().unwrap();
+        let best = restored_best(&dir, &Journal::stats(&journal).unwrap().verified)
+            .unwrap()
+            .unwrap();
         assert_eq!(best.score, 1.0);
         assert_eq!(best.text.as_deref(), Some(kept));
 
         fs::write(dir.join("best.region.rs"), "other\n").unwrap();
-        let best = restored_best(&dir, &journal).unwrap().unwrap();
+        let best = restored_best(&dir, &Journal::stats(&journal).unwrap().verified)
+            .unwrap()
+            .unwrap();
         assert_eq!(best.score, 1.0);
         assert_eq!(best.text, None);
 
@@ -1390,7 +1332,9 @@ mod tests {
     }
 
     fn journal_line(hash: &str, status: &str, score: &str) -> String {
-        format!(r#"{{"hash":"{hash}","status":"{status}","score":{score}}}"#)
+        format!(
+            r#"{{"hash":"{hash}","status":"{status}","score":{score},"gate":"oracle","diagnostics":[],"proposer":"seed","n":1}}"#
+        )
     }
 
     struct List {

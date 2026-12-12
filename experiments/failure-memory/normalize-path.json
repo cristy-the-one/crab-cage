@@ -1,0 +1,68 @@
+{
+  "failures": [
+    {
+      "count": 1,
+      "failure": {
+        "actual": "/a/b/c\n//usr/lib\n",
+        "expected": "a/b/c\n/usr/lib\n",
+        "id": "01-plain",
+        "input": "a/b/c\n/usr/lib\n"
+      }
+    },
+    {
+      "count": 7,
+      "failure": {
+        "actual": "a/b/c\n//usr/lib\n",
+        "expected": "a/b/c\n/usr/lib\n",
+        "id": "01-plain",
+        "input": "a/b/c\n/usr/lib\n"
+      }
+    },
+    {
+      "count": 1,
+      "failure": {
+        "actual": "a/./b\n./a\n/a/./b/.\n",
+        "expected": "a/b\na\n/a/b\n",
+        "id": "02-dots",
+        "input": "a/./b\n./a\n/a/./b/.\n"
+      }
+    },
+    {
+      "count": 1,
+      "failure": {
+        "actual": "a//b\n/usr//lib///x\n//a\n",
+        "expected": "a/b\n/usr/lib/x\n/a\n",
+        "id": "03-doubled-slashes",
+        "input": "a//b\n/usr//lib///x\n//a\n"
+      }
+    },
+    {
+      "count": 1,
+      "failure": {
+        "actual": "a/b/c\n/a/b/../../c\n",
+        "expected": "a/c\n/c\n",
+        "id": "05-parent",
+        "input": "a/b/../c\n/a/b/../../c\n"
+      }
+    },
+    {
+      "count": 6,
+      "failure": {
+        "actual": "/..\n/../a\n/../b\n",
+        "expected": "/\n/a\n/b\n",
+        "id": "06-above-root",
+        "input": "/..\n/../a\n/a/../../b\n"
+      }
+    },
+    {
+      "count": 1,
+      "failure": {
+        "actual": ".\na\nb\n.\n",
+        "expected": "..\n../a\n../b\n../..\n",
+        "id": "07-relative-parent-kept",
+        "input": "..\n../a\na/../../b\n../../x/..\n"
+      }
+    }
+  ],
+  "schema": 1
+}

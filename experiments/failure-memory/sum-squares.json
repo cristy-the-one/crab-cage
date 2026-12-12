@@ -1,0 +1,14 @@
+{
+  "failures": [
+    {
+      "count": 1,
+      "failure": {
+        "actual": "1\n",
+        "expected": "41\n",
+        "id": "negatives",
+        "input": "-4\n5\n"
+      }
+    }
+  ],
+  "schema": 1
+}

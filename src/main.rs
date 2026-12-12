@@ -1,6 +1,5 @@
-use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -207,6 +206,9 @@ struct RunArgs {
     /// `local` asks a loopback model for each region.
     #[arg(long)]
     backend: Option<String>,
+    /// Grap crab_memory --failures-json export for the local model.
+    #[arg(long, requires = "backend")]
+    failure_memory: Option<PathBuf>,
     /// Loopback model URL. Default http://127.0.0.1:11434/v1.
     #[arg(long)]
     endpoint: Option<String>,
@@ -622,7 +624,7 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode> {
     // proposer, which reads what became of its own regions.
     let repairs = crab_cage::repair::RepairLog::default();
     let mut model = None;
-    run::attach_model_with_species(
+    run::attach_model_with_memory(
         args.backend.as_deref(),
         args.endpoint.as_deref(),
         args.model.as_deref(),
@@ -631,6 +633,7 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode> {
         Some(&args.out.join("prompts")),
         Some(&repairs),
         archive_ref,
+        args.failure_memory.as_deref(),
         &mut model,
         &mut proposers,
     )?;
@@ -913,16 +916,21 @@ fn summary_cmd(args: SummaryArgs) -> Result<()> {
             journal_path.display()
         )));
     }
-    let stats = parse_journal_stats(&journal_path)?;
+    let stats = Journal::stats(&journal_path)?;
     let species_manifest = out_dir.and_then(crab_cage::species::read_manifest_json);
     if args.json {
         let best_region = out_dir
             .map(|dir| dir.join("best.region.rs"))
             .filter(|path| path.is_file())
-            .and_then(|path| fs::read_to_string(path).ok());
+            .and_then(|path| fs::read_to_string(path).ok())
+            .filter(|text| {
+                stats
+                    .best_proven()
+                    .is_some_and(|(_, hash)| crab_cage::pipeline::candidate_hash(text) == hash)
+            });
         let top_codes: Vec<serde_json::Value> = stats
-            .top_codes
-            .iter()
+            .top_codes()
+            .into_iter()
             .map(|(code, count)| serde_json::json!({ "code": code, "count": count }))
             .collect();
         let best = stats
@@ -930,11 +938,11 @@ fn summary_cmd(args: SummaryArgs) -> Result<()> {
             .as_ref()
             .map(|(score, hash)| serde_json::json!({ "score": score, "hash": hash }));
         let proposers: Vec<serde_json::Value> = stats
-            .proposers
-            .iter()
-            .map(|p| {
+            .proposers()
+            .into_iter()
+            .map(|(name, p)| {
                 serde_json::json!({
-                    "proposer": p.name,
+                    "proposer": name,
                     "candidates": p.candidates,
                     "proven": p.proven,
                     "best_proven": p.best_proven,
@@ -961,19 +969,20 @@ fn summary_cmd(args: SummaryArgs) -> Result<()> {
             "proposers": proposers,
             "species": species_manifest,
             "best": best,
+            "best_proven": stats.best_proven().map(|(score,hash)| serde_json::json!({"score":score,"hash":hash})),
             "ms_total": {
-                "check": stats.ms_check,
-                "build": stats.ms_build,
-                "run": stats.ms_run,
-                "opt": stats.ms_opt,
-                "oracle": stats.ms_oracle,
+                "check": stats.ms.check,
+                "build": stats.ms.build,
+                "run": stats.ms.run,
+                "opt": stats.ms.opt,
+                "oracle": stats.ms.oracle,
             },
             "best_region": best_region,
         });
         crab_cage::console::line(&serde_json::to_string(&payload)?);
         return Ok(());
     }
-    let text = Journal::summary(&journal_path)?;
+    let text = stats.summary();
     crab_cage::console::print(&text);
     if let Some(sp) = &species_manifest {
         if let Some(count) = sp.get("count").and_then(|v| v.as_u64()) {
@@ -982,159 +991,9 @@ fn summary_cmd(args: SummaryArgs) -> Result<()> {
     }
     crab_cage::console::line(&format!(
         "ms total check={} build={} run={} opt={} oracle={}",
-        stats.ms_check, stats.ms_build, stats.ms_run, stats.ms_opt, stats.ms_oracle
+        stats.ms.check, stats.ms.build, stats.ms.run, stats.ms.opt, stats.ms.oracle
     ));
     Ok(())
-}
-
-struct ProposerStat {
-    name: String,
-    candidates: u64,
-    proven: u64,
-    best_proven: Option<f64>,
-}
-
-#[derive(Default)]
-struct JournalStats {
-    candidates: u64,
-    rejected: u64,
-    scored: u64,
-    proven: u64,
-    diverged: u64,
-    gate_prefilter: u64,
-    gate_check: u64,
-    gate_build: u64,
-    gate_run: u64,
-    gate_oracle: u64,
-    ms_check: u64,
-    ms_build: u64,
-    ms_run: u64,
-    ms_opt: u64,
-    ms_oracle: u64,
-    top_codes: Vec<(String, u64)>,
-    proposers: Vec<ProposerStat>,
-    best: Option<(f64, String)>,
-}
-
-fn parse_journal_stats(path: &Path) -> Result<JournalStats> {
-    let text = fs::read_to_string(path)?;
-    let ends_with_newline = text.ends_with('\n');
-    let segments: Vec<&str> = text.split('\n').collect();
-    let mut stats = JournalStats::default();
-    let mut codes: HashMap<String, u64> = HashMap::new();
-    let mut proposer_map: HashMap<String, (u64, u64, Option<f64>)> = HashMap::new();
-    for (index, raw) in segments.iter().enumerate() {
-        let line = raw.trim_end_matches('\r').trim();
-        if line.is_empty() {
-            continue;
-        }
-        let is_last = index + 1 == segments.len();
-        let value: serde_json::Value = match serde_json::from_str(line) {
-            Ok(value) => value,
-            Err(_) if is_last && !ends_with_newline => continue,
-            Err(error) => {
-                return Err(err(format!(
-                    "{}: journal line {}: {error}",
-                    path.display(),
-                    index + 1
-                )));
-            }
-        };
-        stats.candidates += 1;
-        let status = value.get("status").and_then(|v| v.as_str()).unwrap_or("");
-        let gate = value.get("gate").and_then(|v| v.as_str()).unwrap_or("");
-        let proposer_name = value
-            .get("proposer")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
-        let p_entry = proposer_map
-            .entry(proposer_name.to_string())
-            .or_insert((0, 0, None));
-        p_entry.0 += 1;
-        if status == "proven" {
-            p_entry.1 += 1;
-            if let Some(sc) = value
-                .get("score")
-                .and_then(|v| v.as_f64())
-                .filter(|s| s.is_finite())
-            {
-                p_entry.2 = Some(match p_entry.2 {
-                    Some(prev) => prev.min(sc),
-                    None => sc,
-                });
-            }
-        }
-        match status {
-            "rejected" => {
-                stats.rejected += 1;
-                match gate {
-                    "prefilter" => stats.gate_prefilter += 1,
-                    "check" => stats.gate_check += 1,
-                    "build" => stats.gate_build += 1,
-                    "run" => stats.gate_run += 1,
-                    "oracle" => stats.gate_oracle += 1,
-                    _ => {}
-                }
-            }
-            "scored" => stats.scored += 1,
-            "proven" => stats.proven += 1,
-            "diverged" => stats.diverged += 1,
-            _ => {}
-        }
-        if let Some(diags) = value.get("diagnostics").and_then(|v| v.as_array()) {
-            for diag in diags {
-                if let Some(code) = diag.get("code").and_then(|v| v.as_str()) {
-                    if !code.is_empty() {
-                        *codes.entry(code.to_string()).or_default() += 1;
-                    }
-                }
-            }
-        }
-        if let Some(ms) = value.get("ms") {
-            stats.ms_check += ms.get("check").and_then(|v| v.as_u64()).unwrap_or(0);
-            stats.ms_build += ms.get("build").and_then(|v| v.as_u64()).unwrap_or(0);
-            stats.ms_run += ms.get("run").and_then(|v| v.as_u64()).unwrap_or(0);
-            stats.ms_opt += ms.get("opt").and_then(|v| v.as_u64()).unwrap_or(0);
-            stats.ms_oracle += ms.get("oracle").and_then(|v| v.as_u64()).unwrap_or(0);
-        }
-        if matches!(status, "scored" | "proven") {
-            if let (Some(score), Some(hash)) = (
-                value
-                    .get("score")
-                    .and_then(|v| v.as_f64())
-                    .filter(|s| s.is_finite()),
-                value.get("hash").and_then(|v| v.as_str()),
-            ) {
-                let take = match &stats.best {
-                    Some((best_score, _)) => score < *best_score,
-                    None => true,
-                };
-                if take {
-                    stats.best = Some((score, hash.to_string()));
-                }
-            }
-        }
-    }
-    let mut ranked: Vec<(String, u64)> = codes.into_iter().collect();
-    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-    ranked.truncate(10);
-    stats.top_codes = ranked;
-    let mut prop_list: Vec<ProposerStat> = proposer_map
-        .into_iter()
-        .map(|(name, (candidates, proven, best_proven))| ProposerStat {
-            name,
-            candidates,
-            proven,
-            best_proven,
-        })
-        .collect();
-    prop_list.sort_by(|a, b| {
-        b.candidates
-            .cmp(&a.candidates)
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    stats.proposers = prop_list;
-    Ok(stats)
 }
 
 fn init_cmd(args: InitArgs) -> Result<()> {

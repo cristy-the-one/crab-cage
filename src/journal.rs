@@ -4,20 +4,20 @@
 //! Opening an existing file continues `n` after the records already there.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use serde::Deserialize;
 
 use crate::error::{err, Result};
-use crate::pipeline::{Gate, Status, Verdict};
+use crate::pipeline::{Gate, Ms, Status, Verdict, LUST_ONLY};
 
 /// File handle plus the hashes already written.
 pub struct Journal {
     file: File,
     seen: HashSet<String>,
-    next_n: u64,
+    pub(crate) stats: JournalStats,
     /// The last record parsed and the file did not end in a newline. The next
     /// append writes that newline first so the new object stays on its own line.
     needs_leading_newline: bool,
@@ -30,30 +30,20 @@ impl Journal {
     /// Create `path` if it is missing. An existing file is not truncated;
     /// its hashes are loaded.
     pub fn open(path: &Path) -> Result<Journal> {
-        let text = if path.is_file() {
-            fs::read_to_string(path)?
-        } else {
-            String::new()
-        };
-        let loaded = parse_records(path, &text)?;
-        let mut seen = HashSet::with_capacity(loaded.records.len());
-        for record in &loaded.records {
-            seen.insert(record.hash.clone());
-        }
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .open(path)?;
+        let mut seen = HashSet::new();
+        let (stats, partial_tail, needs_leading_newline) = scan(path, &file, Some(&mut seen))?;
         file.seek(SeekFrom::End(0))?;
         Ok(Journal {
             file,
             seen,
-            next_n: following_n(loaded.records.len())?,
-            needs_leading_newline: loaded.partial_tail.is_none()
-                && !text.is_empty()
-                && !text.ends_with('\n'),
-            partial_tail: loaded.partial_tail,
+            stats,
+            needs_leading_newline,
+            partial_tail,
         })
     }
 
@@ -65,13 +55,13 @@ impl Journal {
     /// The `n` of the most recently appended (or loaded) record, or 0 when
     /// the journal is empty.
     pub fn last_n(&self) -> u64 {
-        self.next_n.saturating_sub(1)
+        self.stats.candidates
     }
 
     /// Write one JSON line — the verdict plus `proposer` and `n` — and flush.
     pub fn append(&mut self, verdict: &Verdict, proposer: &str) -> Result<()> {
-        let n = self.next_n;
-        let next = n
+        let n = self
+            .last_n()
             .checked_add(1)
             .ok_or_else(|| err("journal line count overflow"))?;
         if let Some(len) = self.partial_tail {
@@ -89,7 +79,23 @@ impl Journal {
         self.needs_leading_newline = false;
         self.file.flush()?;
         self.seen.insert(verdict.hash.clone());
-        self.next_n = next;
+        self.stats.record(Record {
+            hash: verdict.hash.clone(),
+            gate: verdict.gate,
+            status: verdict.status,
+            score: verdict.score,
+            diagnostics: verdict
+                .diagnostics
+                .iter()
+                .map(|d| Code {
+                    code: d.code.clone(),
+                })
+                .collect(),
+            proposer: proposer.into(),
+            ms: verdict.ms,
+            note: verdict.note.clone(),
+            _n: n,
+        });
         Ok(())
     }
 
@@ -114,9 +120,12 @@ impl Journal {
     /// crash fragment: it is skipped here and in [`Journal::open`]. A bad
     /// line anywhere else is an error.
     pub fn summary(path: &Path) -> Result<String> {
-        let text = fs::read_to_string(path)?;
-        let loaded = parse_records(path, &text)?;
-        Ok(render_summary(&loaded.records))
+        Ok(Self::stats(path)?.summary())
+    }
+
+    /// Summarize without retaining every record or building a deduplication set.
+    pub fn stats(path: &Path) -> Result<JournalStats> {
+        Ok(scan(path, &File::open(path)?, None)?.0)
     }
 }
 
@@ -127,8 +136,11 @@ struct Record {
     status: Status,
     score: Option<f64>,
     diagnostics: Vec<Code>,
-    #[serde(rename = "proposer")]
-    _proposer: String,
+    proposer: String,
+    #[serde(default)]
+    ms: Ms,
+    #[serde(default)]
+    note: String,
     #[serde(rename = "n")]
     _n: u64,
 }
@@ -138,54 +150,46 @@ struct Code {
     code: String,
 }
 
-struct Loaded {
-    records: Vec<Record>,
-    /// Start of an unparsable last line that has no trailing newline.
-    partial_tail: Option<u64>,
-}
-
-fn parse_records(path: &Path, text: &str) -> Result<Loaded> {
-    let ends_with_newline = text.ends_with('\n');
-    let segments: Vec<&str> = text.split('\n').collect();
-    let mut records = Vec::new();
-    let mut partial_tail = None;
-    for (index, raw) in segments.iter().enumerate() {
-        let line = raw.trim_end_matches('\r').trim();
-        if line.is_empty() {
-            continue;
+// Read bytes so a crash halfway through a UTF-8 character is recoverable too.
+// Keep the original file intact until a replacement record is appended.
+fn scan(
+    path: &Path,
+    file: &File,
+    mut seen: Option<&mut HashSet<String>>,
+) -> Result<(JournalStats, Option<u64>, bool)> {
+    let mut reader = BufReader::new(file);
+    let mut stats = JournalStats::default();
+    let mut buf = Vec::new();
+    let mut offset = 0;
+    let mut line = 0;
+    let mut needs_newline = false;
+    loop {
+        buf.clear();
+        let len = reader.read_until(b'\n', &mut buf)?;
+        if len == 0 {
+            return Ok((stats, None, needs_newline));
         }
-        let is_last = index + 1 == segments.len();
-        match serde_json::from_str::<Record>(line) {
-            Ok(record) => records.push(record),
-            Err(source) => {
-                if is_last && !ends_with_newline {
-                    partial_tail = Some(tail_offset(text)?);
-                    continue;
+        line += 1u64;
+        needs_newline = !buf.ends_with(b"\n");
+        if !buf.iter().all(u8::is_ascii_whitespace) {
+            match serde_json::from_slice::<Record>(&buf) {
+                Ok(record) => {
+                    if let Some(set) = &mut seen {
+                        set.insert(record.hash.clone());
+                    }
+                    stats.record(record);
                 }
-                return Err(err(format!(
-                    "{}: journal line {}: {source}",
-                    path.display(),
-                    index + 1
-                )));
+                Err(_) if needs_newline => return Ok((stats, Some(offset), false)),
+                Err(error) => {
+                    return Err(err(format!(
+                        "{}: journal line {line}: {error}",
+                        path.display()
+                    )))
+                }
             }
         }
+        offset += len as u64;
     }
-    Ok(Loaded {
-        records,
-        partial_tail,
-    })
-}
-
-fn tail_offset(text: &str) -> Result<u64> {
-    let pos = text.rfind('\n').map(|index| index + 1).unwrap_or(0);
-    u64::try_from(pos).map_err(|_| err("journal is too large"))
-}
-
-fn following_n(count: usize) -> Result<u64> {
-    let count = u64::try_from(count).map_err(|_| err("journal has too many lines"))?;
-    count
-        .checked_add(1)
-        .ok_or_else(|| err("journal has too many lines"))
 }
 
 fn encode_line(verdict: &Verdict, proposer: &str, n: u64) -> Result<Vec<u8>> {
@@ -203,79 +207,153 @@ fn encode_line(verdict: &Verdict, proposer: &str, n: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn render_summary(records: &[Record]) -> String {
-    let mut rejected = 0u64;
-    let mut scored = 0u64;
-    let mut proven = 0u64;
-    let mut diverged = 0u64;
-    let mut prefilter = 0u64;
-    let mut check = 0u64;
-    let mut build = 0u64;
-    let mut run = 0u64;
-    let mut oracle = 0u64;
-    let mut codes: HashMap<&str, u64> = HashMap::new();
-    let mut best: Option<(f64, &str)> = None;
+#[derive(Default)]
+pub(crate) struct ProvenScan {
+    pub lowest_score: Option<f64>,
+    pub lowest_hash: Option<String>,
+    pub any: bool,
+    pub zero: bool,
+}
 
-    for record in records {
-        match record.status {
+#[derive(Default)]
+pub struct ProposerStat {
+    pub candidates: u64,
+    pub proven: u64,
+    pub best_proven: Option<f64>,
+}
+
+#[derive(Default)]
+pub struct JournalStats {
+    pub candidates: u64,
+    pub rejected: u64,
+    pub scored: u64,
+    pub proven: u64,
+    pub diverged: u64,
+    pub gate_prefilter: u64,
+    pub gate_check: u64,
+    pub gate_build: u64,
+    pub gate_run: u64,
+    pub gate_oracle: u64,
+    pub ms: Ms,
+    codes: HashMap<String, u64>,
+    proposers: HashMap<String, ProposerStat>,
+    pub best: Option<(f64, String)>,
+    pub(crate) verified: ProvenScan,
+    pub(crate) lust_only: u64,
+}
+
+impl JournalStats {
+    pub fn best_proven(&self) -> Option<(f64, &str)> {
+        Some((
+            self.verified.lowest_score?,
+            self.verified.lowest_hash.as_deref()?,
+        ))
+    }
+
+    fn record(&mut self, r: Record) {
+        self.candidates += 1;
+        let p = self.proposers.entry(r.proposer).or_default();
+        p.candidates += 1;
+        if r.note.starts_with(LUST_ONLY) {
+            self.lust_only += 1;
+        }
+        self.ms.check = self.ms.check.saturating_add(r.ms.check);
+        self.ms.build = self.ms.build.saturating_add(r.ms.build);
+        self.ms.run = self.ms.run.saturating_add(r.ms.run);
+        self.ms.opt = self.ms.opt.saturating_add(r.ms.opt);
+        self.ms.oracle = self.ms.oracle.saturating_add(r.ms.oracle);
+        for d in r.diagnostics {
+            if !d.code.is_empty() {
+                *self.codes.entry(d.code).or_default() += 1;
+            }
+        }
+        let score = r.score.filter(|s| s.is_finite());
+        match r.status {
             Status::Rejected => {
-                rejected += 1;
-                match record.gate {
-                    Gate::Prefilter => prefilter += 1,
-                    Gate::Check => check += 1,
-                    Gate::Build => build += 1,
-                    Gate::Run => run += 1,
-                    Gate::Oracle => oracle += 1,
+                self.rejected += 1;
+                match r.gate {
+                    Gate::Prefilter => self.gate_prefilter += 1,
+                    Gate::Check => self.gate_check += 1,
+                    Gate::Build => self.gate_build += 1,
+                    Gate::Run => self.gate_run += 1,
+                    Gate::Oracle => self.gate_oracle += 1,
                 }
             }
-            Status::Scored => scored += 1,
-            Status::Proven => proven += 1,
-            Status::Diverged => diverged += 1,
-        }
-        for diagnostic in &record.diagnostics {
-            *codes.entry(diagnostic.code.as_str()).or_default() += 1;
-        }
-        if !matches!(record.status, Status::Scored | Status::Proven) {
-            continue;
-        }
-        if let Some(score) = record.score {
-            if !score.is_finite() {
-                continue;
+            Status::Scored => self.scored += 1,
+            Status::Diverged => self.diverged += 1,
+            Status::Proven => {
+                self.proven += 1;
+                p.proven += 1;
+                self.verified.any = true;
+                if let Some(s) = score {
+                    p.best_proven = Some(p.best_proven.map_or(s, |old| old.min(s)));
+                    self.verified.zero |= s == 0.0;
+                    if self.verified.lowest_score.map_or(true, |old| s < old) {
+                        self.verified.lowest_score = Some(s);
+                        self.verified.lowest_hash = Some(r.hash.clone());
+                    }
+                }
             }
-            let take = match best {
-                Some((best_score, _)) => score < best_score,
-                None => true,
-            };
-            if take {
-                best = Some((score, record.hash.as_str()));
+        }
+        if matches!(r.status, Status::Proven | Status::Scored) {
+            if let Some(s) = score {
+                if self.best.as_ref().map_or(true, |(old, _)| s < *old) {
+                    self.best = Some((s, r.hash));
+                }
             }
         }
     }
 
-    let mut ranked: Vec<(&str, u64)> = codes.into_iter().collect();
-    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
-    ranked.truncate(10);
-    let mut code_text = String::new();
-    if ranked.is_empty() {
-        code_text.push_str("none");
-    } else {
-        for (index, (code, count)) in ranked.iter().enumerate() {
-            if index > 0 {
-                code_text.push(' ');
-            }
-            code_text.push_str(code);
-            code_text.push('=');
-            code_text.push_str(&count.to_string());
-        }
+    pub fn proposers(&self) -> Vec<(&String, &ProposerStat)> {
+        let mut rows: Vec<_> = self.proposers.iter().collect();
+        rows.sort_by(|(a, x), (b, y)| y.candidates.cmp(&x.candidates).then_with(|| a.cmp(b)));
+        rows
     }
-    let best_text = match best {
-        Some((score, hash)) => format!("{score} {hash}"),
-        None => "none".to_string(),
-    };
-    format!(
+
+    pub fn top_codes(&self) -> Vec<(&String, &u64)> {
+        let mut rows: Vec<_> = self.codes.iter().collect();
+        rows.sort_by(|(a, x), (b, y)| y.cmp(x).then_with(|| a.cmp(b)));
+        rows.truncate(10);
+        rows
+    }
+
+    pub fn summary(&self) -> String {
+        let ranked = self.top_codes();
+        let Self {
+            candidates: total,
+            rejected,
+            scored,
+            proven,
+            diverged,
+            gate_prefilter: prefilter,
+            gate_check: check,
+            gate_build: build,
+            gate_run: run,
+            gate_oracle: oracle,
+            best,
+            ..
+        } = self;
+        let mut code_text = String::new();
+        if ranked.is_empty() {
+            code_text.push_str("none");
+        } else {
+            for (index, (code, count)) in ranked.iter().enumerate() {
+                if index > 0 {
+                    code_text.push(' ');
+                }
+                code_text.push_str(code);
+                code_text.push('=');
+                code_text.push_str(&count.to_string());
+            }
+        }
+        let best_text = match best {
+            Some((score, hash)) => format!("{score} {hash}"),
+            None => "none".to_string(),
+        };
+        format!(
         "candidates {total}\nstatus rejected={rejected} scored={scored} proven={proven} diverged={diverged}\nrejected prefilter={prefilter} check={check} build={build} run={run} oracle={oracle}\ncodes {code_text}\nbest {best_text}\n",
-        total = records.len(),
     )
+    }
 }
 
 #[cfg(test)]
@@ -539,5 +617,34 @@ best 2 aaaaaaaaaaaaaaaa
         fs::write(&whole, line("aaaaaaaaaaaaaaaa", "scored", "3")).unwrap();
         let opened = Journal::open(&whole).unwrap();
         assert!(opened.seen("aaaaaaaaaaaaaaaa"));
+    }
+
+    #[test]
+    fn torn_unicode_is_replaced_only_on_append_and_live_totals_match_replay() {
+        let path = journal_path("unicode-tail");
+        let mut bytes = line("aaaaaaaaaaaaaaaa", "scored", "0").into_bytes();
+        bytes.extend_from_slice(b"\r\n{\"note\":\"\xf0\x9f");
+        fs::write(&path, &bytes).unwrap();
+        let mut journal = Journal::open(&path).unwrap();
+        assert_eq!(journal.last_n(), 1);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let mut next = verdict(
+            "bbbbbbbbbbbbbbbb",
+            Gate::Oracle,
+            Status::Proven,
+            Some(2.0),
+            &["L0113"],
+        );
+        next.ms.opt = 17;
+        journal.append(&next, "model").unwrap();
+        let replay = Journal::stats(&path).unwrap();
+        assert_eq!(journal.stats.summary(), replay.summary());
+        assert_eq!(journal.stats.ms, replay.ms);
+        assert_eq!(replay.ms.opt, 17);
+        assert_eq!(replay.best_proven(), Some((2.0, "bbbbbbbbbbbbbbbb")));
+        assert_eq!(replay.candidates, 2);
+        bytes.push(b'\n');
+        fs::write(&path, bytes).unwrap();
+        assert!(matches!(Journal::open(&path), Err(e) if e.to_string().contains("journal line 2")));
     }
 }

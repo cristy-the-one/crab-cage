@@ -22,7 +22,7 @@ Crab Cage is MIT OR Apache-2.0. It does not phone home. The only network client 
 ## What you need
 
 - Rust (the 1.74 toolchain or anything newer) and `rustc` on `PATH`. Linux and Windows are the tested hosts.
-- Optional: a [lust v0.4.0](https://github.com/cristy-the-one/lust-lang/releases/tag/v0.4.0) binary (prebuilt releases for Linux, Windows, and macOS). Without lust, `rustc` does the fast gates too: slower, same results.
+- Optional: a [lust v0.4.2](https://github.com/cristy-the-one/lust-lang/releases/tag/v0.4.2) binary (prebuilt releases for Linux, Windows, and macOS). Without lust, `rustc` does the fast gates too: slower, same results.
 - Optional, for `--backend local`: Ollama or llama.cpp with a coding model. See [A local model](#a-local-model).
 
 ## Build
@@ -156,6 +156,14 @@ prompts/          with --backend local: each request to the model and its reply,
 - **`--jobs N`** evaluates up to `N` candidates at the same time. The journal keeps the order the candidates were proposed in.
 - **`work/divergences/<hash>/`** holds the source, the input, and both outputs whenever lust and `rustc` disagree. Each one is a lust bug report.
 
+Use `crab-cage summary <out> --json` to distinguish the lowest score (`best`,
+including provisional scores) from the lowest rustc-verified result
+(`best_proven`). `best_region` is null unless the saved region matches the
+verified candidate's hash. Summary streams the journal once. Resume keeps
+the hashes needed for deduplication and updates totals as verdicts arrive.
+An incomplete final record is replaced on the next append, even if a crash
+split a UTF-8 character. Malformed newline-terminated records are errors.
+
 Past runs can also supply proposal evidence through Grap's
 [`crab_memory` example](https://github.com/cristy-the-one/grap-rust/blob/master/examples/crab_memory.rs),
 merged in [grap-rust#135](https://github.com/cristy-the-one/grap-rust/pull/135).
@@ -164,6 +172,32 @@ shared diagnostic codes, without changing the run. Retrieval stays outside the
 evaluation loop; retrieved code must pass the current nugget's gates and the
 rustc oracle. Use it on trusted local runs: hash validation blocks path tricks,
 but does not prevent following a symlink already inside the run's `work/`.
+
+### Guide local proposals with earlier wrong answers
+
+For a `pass_all` task, export a trusted earlier run from
+[Grap's example](https://github.com/cristy-the-one/grap-rust/pull/136) once.
+Use UTF-8 for the file. The export contains case data, including wrong answers.
+
+```sh
+cargo run --quiet --manifest-path ../grap-rust/Cargo.toml --example crab_memory -- \
+  old-run --failures-json > failures.json
+crab-cage run nuggets/normalize-path --out guided-run --backend local \
+  --model YOUR_MODEL --seed 17 --failure-memory failures.json
+```
+
+The optional file is read once. The local model sees up to three distinct
+cases (1,200 bytes of quoted JSON rows), ordered by how often an earlier
+attempt recorded that wrong answer as its first failure. The case ID, input
+and expected output must match the current nugget exactly. The case already
+shown in the current feedback is skipped. When nothing matches, the prompt
+is unchanged. Look in `guided-run/prompts/` for `wrong_output` to see what
+was used.
+
+Only the prompt changes. A prior score gives no credit, and retrieved cases
+never suppress evaluation. Every winner must still pass the rustc oracle.
+See the [paired experiment](experiments/failure-memory/README.md) for results
+and limitations.
 
 ## Lust
 

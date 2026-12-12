@@ -1,0 +1,23 @@
+{
+  "failures": [
+    {
+      "count": 1,
+      "failure": {
+        "actual": "1-5 3-8\n1-10 2-3\n",
+        "expected": "1-8\n1-10\n",
+        "id": "02-overlap",
+        "input": "1-5 3-8\n1-10 2-3\n"
+      }
+    },
+    {
+      "count": 12,
+      "failure": {
+        "actual": "1-4 5-9\n1-4 6-9\n",
+        "expected": "1-9\n1-4 6-9\n",
+        "id": "03-touching",
+        "input": "1-4 5-9\n1-4 6-9\n"
+      }
+    }
+  ],
+  "schema": 1
+}
