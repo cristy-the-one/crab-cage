@@ -266,6 +266,30 @@ pub fn attach_model_with_species<'a>(
     slot: &'a mut Option<ModelProposer>,
     proposers: &mut Vec<&'a mut dyn Proposer>,
 ) -> Result<()> {
+    attach_model_with_memory(
+        backend, endpoint, model, lust_bin, seed, prompt_dir, repairs, species, None, slot,
+        proposers,
+    )
+}
+
+/// Load optional offline evidence once before starting the search.
+#[allow(clippy::too_many_arguments)]
+pub fn attach_model_with_memory<'a>(
+    backend: Option<&str>,
+    endpoint: Option<&str>,
+    model: Option<&str>,
+    lust_bin: Option<&Path>,
+    seed: Option<u64>,
+    prompt_dir: Option<&Path>,
+    repairs: Option<&crate::repair::RepairLog>,
+    species: Option<&SpeciesHandle>,
+    failure_memory: Option<&Path>,
+    slot: &'a mut Option<ModelProposer>,
+    proposers: &mut Vec<&'a mut dyn Proposer>,
+) -> Result<()> {
+    if failure_memory.is_some() && backend.is_none() {
+        return Err(err("--failure-memory needs --backend local"));
+    }
     if backend.is_none() && endpoint.is_none() && model.is_none() {
         return Ok(());
     }
@@ -286,14 +310,16 @@ pub fn attach_model_with_species<'a>(
     // Private to this process: two runs must not write the same file.
     let opinion_dir =
         std::env::temp_dir().join(format!("crab-cage-second-opinion-{}", std::process::id()));
-    *slot = Some(
-        ModelProposer::new(endpoint, model, capabilities)?
-            .with_second_opinion(crate::proposer::rustc_second_opinion(opinion_dir))
-            .with_seed(seed)
-            .with_prompt_log(prompt_dir.map(Path::to_path_buf))
-            .with_repairs(repairs.cloned())
-            .with_species(species.cloned()),
-    );
+    let mut local = ModelProposer::new(endpoint, model, capabilities)?
+        .with_second_opinion(crate::proposer::rustc_second_opinion(opinion_dir))
+        .with_seed(seed)
+        .with_prompt_log(prompt_dir.map(Path::to_path_buf))
+        .with_repairs(repairs.cloned())
+        .with_species(species.cloned());
+    if let Some(path) = failure_memory {
+        local = local.with_failure_memory(path)?;
+    }
+    *slot = Some(local);
     if let Some(proposer) = slot.as_mut() {
         proposers.push(proposer);
     }
@@ -343,7 +369,8 @@ pub fn execute_evolved(
         None => None,
     };
     let mut lust = lust;
-    let work_dir = options.out_dir.join("work");
+    // Lust runs inside work/. Resolve it once so slot and binary paths stay valid there.
+    let work_dir = std::env::current_dir()?.join(&options.out_dir).join("work");
     // Declared before anything that can fail, so the daemon is stopped on
     // every way out of this function, an error included.
     let _daemon = match lust.as_mut() {

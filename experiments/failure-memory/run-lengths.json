@@ -1,0 +1,32 @@
+{
+  "failures": [
+    {
+      "count": 1,
+      "failure": {
+        "actual": "1a1b1c\n1h1e2l1o\n",
+        "expected": "abc\nhe2lo\n",
+        "id": "01-plain",
+        "input": "abc\nhello\n"
+      }
+    },
+    {
+      "count": 1,
+      "failure": {
+        "actual": "abc\nhello\n",
+        "expected": "abc\nhe2lo\n",
+        "id": "01-plain",
+        "input": "abc\nhello\n"
+      }
+    },
+    {
+      "count": 3,
+      "failure": {
+        "actual": "7\na21b\n2024\n",
+        "expected": "17\na21b\n12101214\n",
+        "id": "04-digits",
+        "input": "7\na11b\n2024\n"
+      }
+    }
+  ],
+  "schema": 1
+}

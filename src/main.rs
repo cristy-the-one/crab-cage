@@ -206,6 +206,9 @@ struct RunArgs {
     /// `local` asks a loopback model for each region.
     #[arg(long)]
     backend: Option<String>,
+    /// Grap crab_memory --failures-json export for the local model.
+    #[arg(long, requires = "backend")]
+    failure_memory: Option<PathBuf>,
     /// Loopback model URL. Default http://127.0.0.1:11434/v1.
     #[arg(long)]
     endpoint: Option<String>,
@@ -621,7 +624,7 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode> {
     // proposer, which reads what became of its own regions.
     let repairs = crab_cage::repair::RepairLog::default();
     let mut model = None;
-    run::attach_model_with_species(
+    run::attach_model_with_memory(
         args.backend.as_deref(),
         args.endpoint.as_deref(),
         args.model.as_deref(),
@@ -630,6 +633,7 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode> {
         Some(&args.out.join("prompts")),
         Some(&repairs),
         archive_ref,
+        args.failure_memory.as_deref(),
         &mut model,
         &mut proposers,
     )?;

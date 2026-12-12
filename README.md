@@ -173,6 +173,32 @@ evaluation loop; retrieved code must pass the current nugget's gates and the
 rustc oracle. Use it on trusted local runs: hash validation blocks path tricks,
 but does not prevent following a symlink already inside the run's `work/`.
 
+### Guide local proposals with earlier wrong answers
+
+For a `pass_all` task, export a trusted earlier run from
+[Grap's example](https://github.com/cristy-the-one/grap-rust/pull/136) once.
+Use UTF-8 for the file. The export contains case data, including wrong answers.
+
+```sh
+cargo run --quiet --manifest-path ../grap-rust/Cargo.toml --example crab_memory -- \
+  old-run --failures-json > failures.json
+crab-cage run nuggets/normalize-path --out guided-run --backend local \
+  --model YOUR_MODEL --seed 17 --failure-memory failures.json
+```
+
+The optional file is read once. The local model sees up to three distinct
+cases (1,200 bytes of quoted JSON rows), ordered by how often an earlier
+attempt recorded that wrong answer as its first failure. The case ID, input
+and expected output must match the current nugget exactly. The case already
+shown in the current feedback is skipped. When nothing matches, the prompt
+is unchanged. Look in `guided-run/prompts/` for `wrong_output` to see what
+was used.
+
+Only the prompt changes. A prior score gives no credit, and retrieved cases
+never suppress evaluation. Every winner must still pass the rustc oracle.
+See the [paired experiment](experiments/failure-memory/README.md) for results
+and limitations.
+
 ## Lust
 
 Lust is an external binary. This repo does not contain it.

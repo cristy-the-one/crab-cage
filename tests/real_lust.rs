@@ -311,3 +311,24 @@ fn real_lust_repairs_a_borrow_conflict_then_rustc_proves_the_region() {
     assert_eq!(result.score, Some(0.0));
     let _ = std::fs::remove_dir_all(work);
 }
+
+#[test]
+fn relative_output_does_not_duplicate_the_lust_work_directory() {
+    let Some(bin) = real_lust() else { return };
+    let root = std::env::temp_dir().join(format!("crab-relative-work-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_crab-cage"))
+        .current_dir(&root)
+        .arg("run")
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("nuggets/sum-squares"))
+        .args(["--out", "nested/run", "--budget", "1", "--lust-bin"])
+        .arg(std::env::current_dir().unwrap().join(bin))
+        .output()
+        .unwrap();
+    let bytes = std::fs::read(root.join("nested/run/journal.jsonl"))
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&result.stderr)));
+    let seed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(seed["status"], "proven", "{seed}");
+    assert_eq!(seed["gate"], "oracle");
+    let _ = std::fs::remove_dir_all(root);
+}
